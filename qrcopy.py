@@ -19,6 +19,8 @@ import zxingcpp
 
 WINDOW = "QR Scanner"
 FLASH_FRAMES = 10
+CAMERA_SIZE = (1920, 1080)  # requested; the camera falls back to the nearest size it supports
+DISPLAY_WIDTH = 960  # preview is scaled down to this; decoding still uses the full frame
 
 
 def corners(result):
@@ -74,6 +76,12 @@ def main():
     cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)  # DSHOW opens faster on Windows
     if not cap.isOpened():
         raise SystemExit(f"Could not open camera {args.camera}")
+    # Uncompressed video is often limited to a few frames per second at 1080p, so ask for MJPG
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_SIZE[0])
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_SIZE[1])
+    print(f"Camera resolution: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+          f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}")
 
     print(f"Saving scans to {args.out}")
     current = None  # file being appended to; None means the next scan starts a new one
@@ -86,16 +94,19 @@ def main():
             print("Camera stopped returning frames")
             break
 
-        # Decode the raw frame (a mirrored QR code won't read), then mirror for display
+        # Decode the full-size raw frame (a mirrored QR code won't read), then shrink
+        # and mirror it for display
         results = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
-        width = frame.shape[1]
+        scale = min(1.0, DISPLAY_WIDTH / frame.shape[1])
+        if scale < 1.0:
+            frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         if not args.no_mirror:
             frame = cv2.flip(frame, 1)
 
         for r in results:
-            pts = corners(r)
+            pts = (corners(r) * scale).astype(np.int32)
             if not args.no_mirror:
-                pts[:, 0] = width - 1 - pts[:, 0]
+                pts[:, 0] = frame.shape[1] - 1 - pts[:, 0]
             cv2.polylines(frame, [pts], True, (0, 255, 0), 3)
 
             if r.text in seen:
