@@ -2,14 +2,17 @@
 
 Every new code is appended to the current file, so a file split across a
 sequence of QR codes is rebuilt by scanning them in order. The file is created
-on the first scan; press n to make the next scan start a new file.
+on the first scan; press n to make the next scan start a new file. Press r to
+undo the last appended code (repeatedly, back to the start of the file).
 
 A preview window shows the camera feed, outlines any detected QR code in green,
-and flashes a green border when a code is appended. Press q or Esc (or close
-the window) to quit.
+and flashes a green border when a code is appended. Press s to save the current
+camera frame to frames/ (useful for testing codes that won't read). Press q or
+Esc (or close the window) to quit.
 """
 
 import argparse
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +24,8 @@ WINDOW = "QR Scanner"
 FLASH_FRAMES = 10
 CAMERA_SIZE = (1920, 1080)  # requested; the camera falls back to the nearest size it supports
 DISPLAY_WIDTH = 960  # preview is scaled down to this; decoding still uses the full frame
+FRAMES_DIR = Path(__file__).parent / "frames"
+MESSAGE_SECONDS = 2.0
 
 
 def corners(result):
@@ -47,9 +52,17 @@ def new_file(out_dir):
 
 
 def append(path, text):
-    # newline="" writes the text exactly as scanned, without turning \n into \r\n
-    with path.open("a", encoding="utf-8", newline="") as f:
-        f.write(text)
+    """Append text exactly as scanned and return the file size before it, for undoing."""
+    # Binary mode, so \n isn't turned into \r\n and the returned offset is exact
+    with path.open("ab") as f:
+        start = f.tell()
+        f.write(text.encode("utf-8"))
+    return start
+
+
+def truncate(path, size):
+    with path.open("r+b") as f:
+        f.truncate(size)
 
 
 def draw_text(frame, text, y):
@@ -85,8 +98,11 @@ def main():
 
     print(f"Saving scans to {args.out}")
     current = None  # file being appended to; None means the next scan starts a new one
-    seen = set()  # codes already appended to the current file, so rescans are skipped
+    # (text, file size before it) for each code appended to the current file, in order.
+    # Used to skip rescans and to undo with r.
+    chunks = []
     flash = 0
+    message, message_until = "", 0.0  # temporary third status line
 
     while True:
         ok, frame = cap.read()
@@ -97,6 +113,7 @@ def main():
         # Decode the full-size raw frame (a mirrored QR code won't read), then shrink
         # and mirror it for display
         results = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
+        raw = frame
         scale = min(1.0, DISPLAY_WIDTH / frame.shape[1])
         if scale < 1.0:
             frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -109,14 +126,13 @@ def main():
                 pts[:, 0] = frame.shape[1] - 1 - pts[:, 0]
             cv2.polylines(frame, [pts], True, (0, 255, 0), 3)
 
-            if r.text in seen:
+            if any(text == r.text for text, _ in chunks):
                 continue
             if current is None:
                 current = new_file(args.out)
                 print(f"Started {current.name}")
-            append(current, r.text)
-            seen.add(r.text)
-            print(f"Appended code {len(seen)} to {current.name}: {r.text[:60]!r}")
+            chunks.append((r.text, append(current, r.text)))
+            print(f"Appended code {len(chunks)} to {current.name}: {r.text[:60]!r}")
             flash = FLASH_FRAMES
 
         if flash:
@@ -125,16 +141,41 @@ def main():
         if current is None:
             draw_text(frame, "Next scan starts a new file", 25)
         else:
-            draw_text(frame, f"{current.name}: {len(seen)} code{'s' if len(seen) != 1 else ''}", 25)
-        draw_text(frame, "n: new file   q: quit", 50)
+            draw_text(frame, f"{current.name}: {len(chunks)} code{'s' if len(chunks) != 1 else ''}", 25)
+        draw_text(frame, "n: new file   r: undo last code   s: save frame   q: quit", 50)
+        if time.monotonic() < message_until:
+            draw_text(frame, message, 75)
         cv2.imshow(WINDOW, frame)
 
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("n") and current is not None:
+        key = chr(cv2.waitKey(1) & 0xFF).lower()  # lower() so Caps Lock doesn't matter
+        if key == "n" and current is not None:
             current = None
-            seen.clear()
+            chunks.clear()
             print("Next scan starts a new file")
-        elif key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+        elif key == "r":
+            if not chunks:
+                message = "Nothing to undo"
+            else:
+                text, start = chunks.pop()
+                if start == 0:
+                    # Undid the only code: remove the now-empty file
+                    current.unlink()
+                    message = f"Undid code 1, removed {current.name}"
+                    current = None
+                else:
+                    truncate(current, start)
+                    message = f"Undid code {len(chunks) + 1}: {text[:30]!r}"
+            print(message)
+            message_until = time.monotonic() + MESSAGE_SECONDS
+        elif key == "s":
+            # Save the full-size, unmirrored frame without overlays, exactly as the decoder saw it
+            FRAMES_DIR.mkdir(exist_ok=True)
+            stamp = f"{datetime.now():%Y-%m-%d_%H-%M-%S-%f}"[:-3]  # milliseconds
+            path = FRAMES_DIR / f"frame_{stamp}.png"
+            cv2.imwrite(str(path), raw)
+            print(f"Saved {path}")
+            message, message_until = f"Saved {path.name}", time.monotonic() + MESSAGE_SECONDS
+        elif key in ("q", "\x1b") or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             break
 
     cap.release()
