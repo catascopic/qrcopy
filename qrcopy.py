@@ -1,0 +1,134 @@
+"""Scan QR codes from the webcam and append their contents to a text file.
+
+Every new code is appended to the current file, so a file split across a
+sequence of QR codes is rebuilt by scanning them in order. The file is created
+on the first scan; press n to make the next scan start a new file.
+
+A preview window shows the camera feed, outlines any detected QR code in green,
+and flashes a green border when a code is appended. Press q or Esc (or close
+the window) to quit.
+"""
+
+import argparse
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+import zxingcpp
+
+WINDOW = "QR Scanner"
+FLASH_FRAMES = 10
+
+
+def corners(result):
+    p = result.position
+    return np.array(
+        [
+            [p.top_left.x, p.top_left.y],
+            [p.top_right.x, p.top_right.y],
+            [p.bottom_right.x, p.bottom_right.y],
+            [p.bottom_left.x, p.bottom_left.y],
+        ],
+        np.int32,
+    )
+
+
+def new_file(out_dir):
+    path = out_dir / f"qr_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt"
+    # Two files started in the same second would otherwise share a name
+    n = 2
+    while path.exists():
+        path = out_dir / f"qr_{datetime.now():%Y-%m-%d_%H-%M-%S}_{n}.txt"
+        n += 1
+    return path
+
+
+def append(path, text):
+    # newline="" writes the text exactly as scanned, without turning \n into \r\n
+    with path.open("a", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def draw_text(frame, text, y):
+    # Black outline under white text so it stays readable on any background. The
+    # outline is the same thin text drawn at small offsets: thicker strokes would
+    # space the letters wider and drift out of line with the white text.
+    for dx in (-2, -1, 0, 1, 2):
+        for dy in (-2, -1, 0, 1, 2):
+            cv2.putText(frame, text, (10 + dx, y + dy), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", type=Path, default=Path(__file__).parent / "scans",
+                        help="folder to save scans into (default: scans/ next to this script)")
+    parser.add_argument("--camera", type=int, default=0, help="camera index (default: 0)")
+    parser.add_argument("--no-mirror", action="store_true",
+                        help="show the preview unmirrored")
+    args = parser.parse_args()
+
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)  # DSHOW opens faster on Windows
+    if not cap.isOpened():
+        raise SystemExit(f"Could not open camera {args.camera}")
+
+    print(f"Saving scans to {args.out}")
+    current = None  # file being appended to; None means the next scan starts a new one
+    seen = set()  # codes already appended to the current file, so rescans are skipped
+    flash = 0
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            print("Camera stopped returning frames")
+            break
+
+        # Decode the raw frame (a mirrored QR code won't read), then mirror for display
+        results = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
+        width = frame.shape[1]
+        if not args.no_mirror:
+            frame = cv2.flip(frame, 1)
+
+        for r in results:
+            pts = corners(r)
+            if not args.no_mirror:
+                pts[:, 0] = width - 1 - pts[:, 0]
+            cv2.polylines(frame, [pts], True, (0, 255, 0), 3)
+
+            if r.text in seen:
+                continue
+            if current is None:
+                current = new_file(args.out)
+                print(f"Started {current.name}")
+            append(current, r.text)
+            seen.add(r.text)
+            print(f"Appended code {len(seen)} to {current.name}: {r.text[:60]!r}")
+            flash = FLASH_FRAMES
+
+        if flash:
+            cv2.rectangle(frame, (0, 0), (frame.shape[1] - 1, frame.shape[0] - 1), (0, 255, 0), 12)
+            flash -= 1
+        if current is None:
+            draw_text(frame, "Next scan starts a new file", 25)
+        else:
+            draw_text(frame, f"{current.name}: {len(seen)} code{'s' if len(seen) != 1 else ''}", 25)
+        draw_text(frame, "n: new file   q: quit", 50)
+        cv2.imshow(WINDOW, frame)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("n") and current is not None:
+            current = None
+            seen.clear()
+            print("Next scan starts a new file")
+        elif key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
