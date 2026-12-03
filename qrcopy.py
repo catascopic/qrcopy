@@ -5,6 +5,10 @@ sequence of QR codes is rebuilt by scanning them in order. The file is created
 on the first scan; press n to make the next scan start a new file. Press r to
 undo the last appended code (repeatedly, back to the start of the file).
 
+Fountain-coded codes from qrsend.py are handled separately: they are collected
+in any order, and once enough have been caught the original file is saved under
+its own name, checked against its SHA-256.
+
 A preview window shows the camera feed, outlines any detected QR code in green,
 and flashes a green border when a code is appended. Press s to save the current
 camera frame to frames/ (useful for testing codes that won't read). Press q or
@@ -19,6 +23,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import zxingcpp
+
+import fountain
 
 WINDOW = "QR Scanner"
 FLASH_FRAMES = 10
@@ -65,6 +71,41 @@ def truncate(path, size):
         f.truncate(size)
 
 
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                    *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_name(name):
+    """Make a file name from a received frame safe to create in the output folder."""
+    name = Path(name.replace("\\", "/")).name
+    name = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name)
+    name = name.rstrip(". ")
+    if not name:
+        name = "received.bin"
+    if name.split(".")[0].upper() in WINDOWS_RESERVED:
+        name = "_" + name
+    return name
+
+
+def save_received(out_dir, name, content):
+    """Write a received file without overwriting anything; return its path."""
+    name = Path(safe_name(name))
+    path = out_dir / name
+    n = 2
+    while True:
+        try:
+            with path.open("xb") as f:  # x: fail rather than overwrite
+                f.write(content)
+            return path
+        except FileExistsError:
+            path = out_dir / f"{name.stem} ({n}){name.suffix}"
+            n += 1
+
+
+def size_text(n):
+    return f"{n:,} B" if n < 1024 else f"{n / 1024:,.1f} KB" if n < 1024 ** 2 else f"{n / 1024 ** 2:,.1f} MB"
+
+
 def draw_text(frame, text, y):
     # Black outline under white text so it stays readable on any background. The
     # outline is the same thin text drawn at small offsets: thicker strokes would
@@ -102,7 +143,10 @@ def main():
     # Used to skip rescans and to undo with r.
     chunks = []
     flash = 0
-    message, message_until = "", 0.0  # temporary third status line
+    message, message_until = "", 0.0  # temporary bottom status line
+    transfers = {}  # file_id -> fountain.Decoder for files still arriving
+    received = {}  # file_id -> name saved, so the rest of a finished stream is ignored
+    active = None  # file_id of the fountain stream seen most recently
 
     while True:
         ok, frame = cap.read()
@@ -126,6 +170,34 @@ def main():
                 pts[:, 0] = frame.shape[1] - 1 - pts[:, 0]
             cv2.polylines(frame, [pts], True, (0, 255, 0), 3)
 
+            if fountain.is_frame(r.bytes):
+                try:
+                    file_id, length, block_size, seq, block = fountain.parse_frame(r.bytes)
+                except fountain.FrameError:
+                    continue  # misread; the sender will show plenty more
+                active = file_id
+                if file_id in received:
+                    continue
+                decoder = transfers.get(file_id)
+                if decoder is None or not decoder.matches(file_id, length, block_size):
+                    decoder = transfers[file_id] = fountain.Decoder(file_id, length, block_size)
+                    print(f"Receiving a {size_text(length)} file in {decoder.k} blocks")
+                if not decoder.add(seq, block) or not decoder.done:
+                    continue
+                del transfers[file_id]
+                try:
+                    name, content = decoder.result()
+                except fountain.FrameError as e:
+                    message = f"Transfer failed ({e}), starting over"
+                else:
+                    path = save_received(args.out, name, content)
+                    received[file_id] = path.name
+                    message = f"Received {path.name} ({size_text(len(content))})"
+                    flash = FLASH_FRAMES
+                print(message)
+                message_until = time.monotonic() + MESSAGE_SECONDS
+                continue
+
             if any(text == r.text for text, _ in chunks):
                 continue
             if current is None:
@@ -143,8 +215,17 @@ def main():
         else:
             draw_text(frame, f"{current.name}: {len(chunks)} code{'s' if len(chunks) != 1 else ''}", 25)
         draw_text(frame, "n: new file   r: undo last code   s: save frame   q: quit", 50)
+        y = 75
+        if active in received:
+            draw_text(frame, f"Received {received[active]}", y)
+            y += 25
+        elif active in transfers:
+            d = transfers[active]
+            draw_text(frame, f"Receiving {size_text(d.length)}: {d.rank}/{d.k} blocks "
+                             f"({100 * d.rank // d.k}%), {len(d.seen)} codes caught", y)
+            y += 25
         if time.monotonic() < message_until:
-            draw_text(frame, message, 75)
+            draw_text(frame, message, y)
         cv2.imshow(WINDOW, frame)
 
         key = chr(cv2.waitKey(1) & 0xFF).lower()  # lower() so Caps Lock doesn't matter
